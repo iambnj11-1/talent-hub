@@ -8,5 +8,17 @@
     "binding": "ASSETS",
     "run_worker_first": ["/api/*"]
   },
-  "ai": {"binding": "AI"}
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "talenthub-db",
+      "database_id": "30ce0e13-8863-46ef-9f37-bd88a4660f5e"
+    }
+  ],
+  "services": [
+    {
+      "binding": "OMEGA",
+      "service": "omega"
+    }
+  ]
 }
