@@ -26,11 +26,13 @@ function extractText(result) {
 }
 
 function cleanMojibake(str) {
-  return str
-    .replace(/cold\u00e2[\u0080-\u00ff]?chain/gi, 'cold-chain')
-    .replace(/\u00e2\u20ac\u201d|\u00e2\u20ac\u201c/g, '-')
-    .replace(/\u00e2\u20ac\u2122|\u00e2\u20ac\u02dc/g, "'")
-    .replace(/\u00e2\u20ac\u0153|\u00e2\u20ac[\u009d\x9d]/g, '"');
+  return String(str || '')
+    .replace(/cold[^\w\s-]{1,4}chain/gi, 'cold-chain')
+    .replace(/\u00c3\u00a2\u00e2\u201a\u00ac[\u009c\u009d]?/g, '"')
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[\u201C\u201D]/g, '"')
+    .replace(/[\u2013\u2014]/g, '-')
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, ' ');
 }
 
 function parseModelJson(rawText) {
@@ -56,17 +58,82 @@ function normalizeProfile(raw) {
   const lists = ['skills', 'experience', 'education', 'certifications'];
   const profile = {};
   for (const key of fields) {
-    profile[key] = typeof raw?.[key] === 'string' ? cleanMojibake(raw[key]).slice(0, 1000) : '';
+    profile[key] = typeof raw?.[key] === 'string' ? cleanMojibake(raw[key]).trim().slice(0, 1000) : '';
   }
   for (const key of lists) {
-    profile[key] = Array.isArray(raw?.[key])
-      ? raw[key]
-          .filter(x => typeof x === 'string')
-          .slice(0, 25)
-          .map(x => cleanMojibake(x).slice(0, 500))
-      : [];
+    const seen = new Set();
+    const arr = Array.isArray(raw?.[key]) ? raw[key] : [];
+    profile[key] = [];
+    for (const item of arr) {
+      if (typeof item !== 'string') continue;
+      const val = cleanMojibake(item).trim().slice(0, 500);
+      if (!val) continue;
+      const k = val.toLowerCase();
+      if (seen.has(k)) continue;
+      seen.add(k);
+      profile[key].push(val);
+      if (profile[key].length >= 25) break;
+    }
   }
   return profile;
+}
+
+function hasExplicitCorrection(text) {
+  return /\b(actually|correction|correct|change|update|move|moved|no longer|instead|not a|switch to)\b/i.test(String(text || ''));
+}
+
+function mergeProfilesDeterministic(priorRaw, incomingRaw, latestUserText) {
+  const prior = normalizeProfile(priorRaw);
+  const incoming = normalizeProfile(incomingRaw);
+  const allowOverwrite = hasExplicitCorrection(latestUserText);
+
+  const merged = { ...prior };
+  for (const key of ['name', 'title', 'location', 'summary']) {
+    if (incoming[key]) {
+      if (!prior[key] || allowOverwrite || key === 'summary') {
+        merged[key] = incoming[key];
+      }
+    }
+  }
+
+  for (const key of ['skills', 'experience', 'education', 'certifications']) {
+    const base = allowOverwrite && incoming[key].length > 0 ? incoming[key] : [...prior[key], ...incoming[key]];
+    const seen = new Set();
+    merged[key] = [];
+    for (const item of base) {
+      const k = item.toLowerCase();
+      if (seen.has(k)) continue;
+      seen.add(k);
+      merged[key].push(item);
+      if (merged[key].length >= 25) break;
+    }
+  }
+
+  return merged;
+}
+
+function computeReadiness(profile) {
+  const missingFields = [];
+  if (!profile.name) missingFields.push('name');
+  if (!profile.title) missingFields.push('title');
+  if (!profile.location) missingFields.push('location');
+  if (!profile.summary) missingFields.push('summary');
+  if (!profile.experience.length && !profile.skills.length) missingFields.push('experience_or_skills');
+
+  const checks = [
+    Boolean(profile.name),
+    Boolean(profile.title),
+    Boolean(profile.location),
+    Boolean(profile.summary),
+    profile.experience.length > 0 || profile.skills.length > 0,
+    profile.certifications.length > 0 || profile.education.length > 0,
+  ];
+  const score = Math.round((checks.filter(Boolean).length / checks.length) * 100);
+  const readyForHandoff = Boolean(
+    profile.name && profile.title && (profile.experience.length > 0 || profile.skills.length > 0)
+  );
+
+  return { score, missingFields, readyForHandoff };
 }
 
 function isValidSessionId(id) {
@@ -76,6 +143,11 @@ function isValidSessionId(id) {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+
+    // Reject bare /api/sessions/ cleanly instead of letting it fall through
+    if (url.pathname === '/api/sessions' || url.pathname === '/api/sessions/') {
+      return Response.json({ error: 'Session ID required' }, { status: 400 });
+    }
 
     const sessionMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)$/);
     if (sessionMatch) {
@@ -99,9 +171,15 @@ export default {
           .prepare('SELECT role, content, created_at FROM messages WHERE session_id = ? ORDER BY id ASC')
           .bind(sessionId)
           .all();
-        let profile = {};
+        let profile = normalizeProfile({});
         try { profile = normalizeProfile(JSON.parse(session.profile_json || '{}')); } catch {}
-        return Response.json({ sessionId: session.id, profile, messages: results || [], updatedAt: session.updated_at });
+        return Response.json({
+          sessionId: session.id,
+          profile,
+          readiness: computeReadiness(profile),
+          messages: results || [],
+          updatedAt: session.updated_at
+        });
       }
 
       if (request.method === 'DELETE') {
@@ -125,9 +203,26 @@ export default {
       }
 
       const sessionId = isValidSessionId(body.sessionId) ? body.sessionId : null;
-      const prior = normalizeProfile(body.profile || {});
+      let prior = normalizeProfile(body.profile || {});
+
+      // Prefer D1 profile as source of truth when session exists
+      if (env.DB && sessionId) {
+        const existing = await env.DB
+          .prepare('SELECT profile_json FROM sessions WHERE id = ?')
+          .bind(sessionId)
+          .first();
+        if (existing?.profile_json) {
+          try { prior = mergeProfilesDeterministic(prior, JSON.parse(existing.profile_json), ''); } catch {}
+        }
+      }
+
+      const readinessBefore = computeReadiness(prior);
       const recentMessages = body.messages.slice(-10);
-      const prompt = `Previously confirmed candidate profile (may be corrected): ${JSON.stringify(prior).slice(0, 6000)}\nReturn the COMPLETE updated profile and next question as JSON.`;
+      const handoffNote = readinessBefore.readyForHandoff
+        ? 'Core intake fields are collected. Ask ONE brief wrap-up or confirmation question before handoff.'
+        : `Missing key fields: ${readinessBefore.missingFields.join(', ') || 'none'}.`;
+
+      const prompt = `Previously confirmed candidate profile (may be corrected): ${JSON.stringify(prior).slice(0, 6000)}\n${handoffNote}\nReturn the COMPLETE updated profile and next question as JSON.`;
       const messages = [
         { role: 'system', content: SYSTEM + '\n' + prompt },
         ...recentMessages
@@ -166,11 +261,12 @@ export default {
         throw lastErr || new Error('Invalid JSON');
       }
 
+      const latestUser = body.messages.at(-1);
       const reply = cleanMojibake(parsed.reply).trim().slice(0, 1500);
-      const profile = normalizeProfile(parsed.profile);
+      const profile = mergeProfilesDeterministic(prior, parsed.profile, latestUser.content);
+      const readiness = computeReadiness(profile);
 
       if (env.DB && sessionId) {
-        const latestUser = body.messages.at(-1);
         await env.DB.batch([
           env.DB.prepare(
             `INSERT INTO sessions (id, profile_json, updated_at)
@@ -186,7 +282,7 @@ export default {
         ]);
       }
 
-      return Response.json({ reply, profile, sessionId });
+      return Response.json({ reply, profile, readiness, sessionId });
     } catch (e) {
       console.error('TalentHub AI error:', e?.message || e);
       return Response.json(
