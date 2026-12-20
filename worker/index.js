@@ -1,4 +1,4 @@
-﻿const MODEL = '@cf/openai/gpt-oss-20b';
+const MODEL = '@cf/openai/gpt-oss-20b';
 const SYSTEM = `You are TalentHub, a concise, friendly career intake interviewer. Ask ONE relevant question at a time. Do not assume the candidate is a software developer. Clarify ambiguous answers (e.g. 'problem management'). Never invent details or treat examples as candidate facts. Extract only information explicitly stated by the candidate. Return ONLY valid JSON with exactly these keys:
 {"reply":"one conversational follow-up question","profile":{"name":"","title":"","location":"","summary":"","skills":[],"experience":[],"education":[],"certifications":[]}}
 The profile is the COMPLETE cumulative profile, not just changes. Each experience item is a short string grounded in candidate statements; likewise education and certifications. Use empty strings/arrays for unknowns. Do not infer employers, degrees, dates, accomplishments, or certifications. A user may correct earlier facts; respect corrections. Keep summaries factual and brief. If an achievement is vague, ask for ONE useful detail such as scope, tools, or measurable impact, without pressuring candidates to invent numbers. Use plain ASCII punctuation only (no smart quotes or em-dashes). Do not include markdown fences.`;
@@ -25,16 +25,45 @@ function extractText(result) {
   return result ? JSON.stringify(result) : '';
 }
 
+function cleanMojibake(str) {
+  return str
+    .replace(/cold\u00e2[\u0080-\u00ff]?chain/gi, 'cold-chain')
+    .replace(/\u00e2\u20ac\u201d|\u00e2\u20ac\u201c/g, '-')
+    .replace(/\u00e2\u20ac\u2122|\u00e2\u20ac\u02dc/g, "'")
+    .replace(/\u00e2\u20ac\u0153|\u00e2\u20ac[\u009d\x9d]/g, '"');
+}
+
+function parseModelJson(rawText) {
+  const cleaned = cleanMojibake(rawText)
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/, '');
+
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    const match = cleaned.match(/\{[\s\S]*\}/);
+    if (!match) throw new Error('Invalid JSON');
+    const candidate = match[0]
+      .replace(/,\s*([}\]])/g, '$1')
+      .replace(/[\u0000-\u001F]+/g, ' ');
+    return JSON.parse(candidate);
+  }
+}
+
 function normalizeProfile(raw) {
   const fields = ['name', 'title', 'location', 'summary'];
   const lists = ['skills', 'experience', 'education', 'certifications'];
   const profile = {};
   for (const key of fields) {
-    profile[key] = typeof raw?.[key] === 'string' ? raw[key].slice(0, 1000) : '';
+    profile[key] = typeof raw?.[key] === 'string' ? cleanMojibake(raw[key]).slice(0, 1000) : '';
   }
   for (const key of lists) {
     profile[key] = Array.isArray(raw?.[key])
-      ? raw[key].filter(x => typeof x === 'string').slice(0, 25).map(x => x.slice(0, 500))
+      ? raw[key]
+          .filter(x => typeof x === 'string')
+          .slice(0, 25)
+          .map(x => cleanMojibake(x).slice(0, 500))
       : [];
   }
   return profile;
@@ -104,26 +133,40 @@ export default {
         ...recentMessages
       ];
 
-      const result = env.OMEGA?.generate
-        ? await env.OMEGA.generate(messages)
-        : await env.AI.run(MODEL, { messages, max_tokens: 1400, response_format: { type: 'json_object' } });
+      let parsed = null;
+      let lastErr = null;
 
-      const text = extractText(result);
-      if (!text || text === '""') throw new Error('No model response');
-      const cleaned = text.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
-      let parsed;
-      try { parsed = JSON.parse(cleaned); }
-      catch {
-        const match = cleaned.match(/\{[\s\S]*\}/);
-        if (!match) throw new Error('Invalid JSON');
-        parsed = JSON.parse(match[0]);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const result = env.OMEGA?.generate
+            ? await env.OMEGA.generate(messages)
+            : await env.AI.run(MODEL, { messages, max_tokens: 1400, response_format: { type: 'json_object' } });
+
+          const text = extractText(result);
+          if (!text || text === '""') throw new Error('No model response');
+
+          const candidate = parseModelJson(text);
+          if (
+            typeof candidate.reply !== 'string' ||
+            !candidate.reply.trim() ||
+            !candidate.profile ||
+            typeof candidate.profile !== 'object'
+          ) {
+            throw new Error('Invalid structured output');
+          }
+
+          parsed = candidate;
+          break;
+        } catch (err) {
+          lastErr = err;
+        }
       }
 
-      if (typeof parsed.reply !== 'string' || !parsed.reply.trim() || !parsed.profile || typeof parsed.profile !== 'object') {
-        throw new Error('Invalid structured output: ' + cleaned.slice(0, 180));
+      if (!parsed) {
+        throw lastErr || new Error('Invalid JSON');
       }
 
-      const reply = parsed.reply.trim().slice(0, 1500);
+      const reply = cleanMojibake(parsed.reply).trim().slice(0, 1500);
       const profile = normalizeProfile(parsed.profile);
 
       if (env.DB && sessionId) {
