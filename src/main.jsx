@@ -36,6 +36,30 @@ const welcome = [
 ];
 
 const storageKey = 'talenthub-prototype-v03';
+const sessionIdKey = 'talenthub-session-id-v01';
+const sessionIdPattern = /^[a-zA-Z0-9_-]{8,64}$/;
+
+function getOrCreateSessionId() {
+  try {
+    const existing = localStorage.getItem(sessionIdKey);
+    if (existing && sessionIdPattern.test(existing)) return existing;
+  } catch {}
+  const bytes = new Uint8Array(8);
+  crypto.getRandomValues(bytes);
+  const hex = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+  const next = 'sess_' + hex;
+  try { localStorage.setItem(sessionIdKey, next); } catch {}
+  return next;
+}
+
+function rotateSessionId() {
+  const bytes = new Uint8Array(8);
+  crypto.getRandomValues(bytes);
+  const hex = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+  const next = 'sess_' + hex;
+  try { localStorage.setItem(sessionIdKey, next); } catch {}
+  return next;
+}
 
 // --------------------------------------------------
 // SESSION STORAGE
@@ -140,6 +164,41 @@ function App() {
       console.warn('Unable to save session:', error);
     }
   }, [session]);
+
+  // --------------------------------------------------
+  // HYDRATE SESSION FROM D1
+  // --------------------------------------------------
+
+  useEffect(() => {
+    let active = true;
+    const sid = getOrCreateSessionId();
+
+    (async () => {
+      try {
+        const res = await fetch(`/api/sessions/`);
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!active || !Array.isArray(data.messages) || !data.profile) return;
+
+        const hydratedMessages = data.messages.map((m, i) => ({
+          id: m.id || `d1_`,
+          who: m.role === 'assistant' ? 'ai' : 'user',
+          text: m.content
+        }));
+
+        if (hydratedMessages.length > 0) {
+          setSession({
+            messages: hydratedMessages,
+            profile: { ...emptyProfile(), ...data.profile }
+          });
+        }
+      } catch (err) {
+        console.warn('D1 hydration skipped:', err);
+      }
+    })();
+
+    return () => { active = false; };
+  }, []);
 
   // --------------------------------------------------
   // AUTOMATIC CHAT SCROLLING
